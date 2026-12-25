@@ -1,7 +1,7 @@
 import express from 'express';
 import multer from 'multer';
 import { Request, Response } from 'express';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, validate as uuidValidate } from 'uuid';
 import crypto from 'crypto';
 import path from 'path';
 import { asyncHandler } from '../middleware/errorHandler';
@@ -9,14 +9,30 @@ import { FileModel } from '../models/FileModel';
 import { minioService } from '../services/MinIOService';
 import { queueService } from '../services/QueueService';
 import { config } from '../config';
-import { ValidationError, NotFoundError } from '../types';
+import { FileStatus, ValidationError, NotFoundError } from '../types';
 import { logger } from '../utils/logger';
+import { mimeTypeOf } from '../utils/metadata';
 
 const router = express.Router();
+const SORT_COLUMNS = ['created_at', 'original_name', 'size_bytes'];
+const STATUSES = ['uploading', 'uploaded', 'processing', 'processed', 'failed'];
+
+const readDate = (name: string, value: unknown): Date | undefined => {
+  if (!value) return undefined;
+  const date = new Date(String(value));
+  if (Number.isNaN(date.getTime())) throw new ValidationError(`${name} is not a date`);
+  return date;
+};
+
+// An id that is not a UUID cannot exist, and PostgreSQL would refuse the query
+router.param('id', (req, res, next, id) => {
+  next(uuidValidate(id) ? undefined : new NotFoundError('File not found'));
+});
 
 // Configure multer for file uploads
 const upload = multer({
   storage: multer.memoryStorage(),
+  defParamCharset: 'utf8', // Without it, the accents in file names are garbled
   limits: {
     fileSize: config.files.maxSize,
     files: 10, // Maximum 10 files per request
@@ -29,7 +45,7 @@ const upload = multer({
       cb(new ValidationError(`File type .${ext} is not allowed`));
     }
   },
-});
+} as multer.Options); // @types/multer does not know defParamCharset yet
 
 // POST /upload - Upload files
 router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, res: Response) => {
@@ -42,6 +58,8 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
   const uploadedFiles = [];
 
   for (const file of files) {
+    const mimeType = mimeTypeOf(file.originalname);
+
     // Generate unique filename
     const fileId = uuidv4();
     const fileExtension = path.extname(file.originalname);
@@ -71,8 +89,7 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
       objectKey,
       file.buffer,
       {
-        'Content-Type': file.mimetype,
-        'Original-Name': file.originalname,
+        'Content-Type': mimeType,
         'File-Hash': hash,
       }
     );
@@ -81,7 +98,7 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
     const fileRecord = await FileModel.create({
       originalName: file.originalname,
       filename,
-      mimeType: file.mimetype,
+      mimeType,
       sizeBytes: file.size,
       hashSha256: hash,
       bucket: config.buckets.uploads,
@@ -95,10 +112,10 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
     await queueService.addMetadataExtractionJob({
       fileId: fileRecord.id,
       filePath: objectKey,
-      mimeType: file.mimetype,
+      mimeType,
     });
 
-    if (file.mimetype.startsWith('image/')) {
+    if (mimeType.startsWith('image/')) {
       await queueService.addThumbnailGenerationJob({
         fileId: fileRecord.id,
         filePath: objectKey,
@@ -108,7 +125,7 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
       });
     }
 
-    if (file.mimetype.startsWith('video/')) {
+    if (mimeType.startsWith('video/')) {
       await queueService.addVideoProcessingJob({
         fileId: fileRecord.id,
         filePath: objectKey,
@@ -121,7 +138,7 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
       originalName: file.originalname,
       filename,
       size: file.size,
-      mimeType: file.mimetype,
+      mimeType,
       isDuplicate: false,
     });
 
@@ -129,13 +146,53 @@ router.post('/upload', upload.array('files'), asyncHandler(async (req: Request, 
       fileId: fileRecord.id,
       filename: file.originalname,
       size: file.size,
-      mimeType: file.mimetype,
+      mimeType,
     });
   }
 
   res.status(201).json({
     message: 'Files uploaded successfully',
     files: uploadedFiles,
+  });
+}));
+
+// GET /search - Search files. Before /:id, which would take "search" for an id
+router.get('/search', asyncHandler(async (req: Request, res: Response) => {
+  const {
+    q,
+    mimeType,
+    status,
+    dateFrom,
+    dateTo,
+    limit = 20,
+    offset = 0,
+    sortBy = 'created_at',
+    sortOrder = 'desc',
+  } = req.query;
+
+  if (status && !STATUSES.includes(status as string)) {
+    throw new ValidationError(`status must be one of: ${STATUSES.join(', ')}`);
+  }
+
+  const searchParams = {
+    query: q as string,
+    mimeType: mimeType as string,
+    status: status as FileStatus | undefined,
+    dateFrom: readDate('dateFrom', dateFrom),
+    dateTo: readDate('dateTo', dateTo),
+    limit: Math.min(Math.max(parseInt(limit as string, 10) || 20, 1), 100),
+    offset: Math.max(parseInt(offset as string, 10) || 0, 0),
+    sortBy: SORT_COLUMNS.includes(sortBy as string) ? sortBy as string : 'created_at',
+    sortOrder: sortOrder === 'asc' ? 'asc' as const : 'desc' as const,
+  };
+
+  const result = await FileModel.search(searchParams);
+
+  res.json({
+    files: result.files,
+    total: result.total,
+    limit: searchParams.limit,
+    offset: searchParams.offset,
   });
 }));
 
@@ -152,15 +209,15 @@ router.get('/:id', asyncHandler(async (req: Request, res: Response) => {
     throw new NotFoundError('File not found');
   }
 
-  // TODO: Get metadata, processed files, and jobs
-  const response = {
+  const { processedFiles, ...details } = await FileModel.findDetails(id);
+  res.json({
     file,
-    metadata: null, // TODO: Implement metadata retrieval
-    processedFiles: [], // TODO: Implement processed files retrieval
-    processingJobs: [], // TODO: Implement jobs retrieval
-  };
-
-  res.json(response);
+    ...details,
+    processedFiles: await Promise.all(processedFiles.map(async (processed) => ({
+      ...processed,
+      url: await minioService.generatePresignedUrl(processed.bucket, processed.objectKey),
+    }))),
+  });
 }));
 
 // GET /files/:id/download - Download file
@@ -207,47 +264,11 @@ router.get('/:id/stream', asyncHandler(async (req: Request, res: Response) => {
   // Set response headers
   res.setHeader('Content-Type', file.mimeType);
   res.setHeader('Content-Length', file.sizeBytes);
-  res.setHeader('Content-Disposition', `inline; filename="${file.originalName}"`);
+  res.setHeader('Content-Disposition', `inline; filename*=UTF-8''${encodeURIComponent(file.originalName)}`);
 
   // Stream file from MinIO
   const stream = await minioService.getFileStream(file.bucket, file.objectKey);
   stream.pipe(res);
-}));
-
-// GET /search - Search files
-router.get('/search', asyncHandler(async (req: Request, res: Response) => {
-  const {
-    q,
-    mimeType,
-    status,
-    dateFrom,
-    dateTo,
-    limit = 20,
-    offset = 0,
-    sortBy = 'created_at',
-    sortOrder = 'desc',
-  } = req.query;
-
-  const searchParams = {
-    query: q as string,
-    mimeType: mimeType as string,
-    status: status as any,
-    dateFrom: dateFrom ? new Date(dateFrom as string) : undefined,
-    dateTo: dateTo ? new Date(dateTo as string) : undefined,
-    limit: parseInt(limit as string, 10),
-    offset: parseInt(offset as string, 10),
-    sortBy: sortBy as string,
-    sortOrder: sortOrder as 'asc' | 'desc',
-  };
-
-  const result = await FileModel.search(searchParams);
-
-  res.json({
-    files: result.files,
-    total: result.total,
-    limit: searchParams.limit,
-    offset: searchParams.offset,
-  });
 }));
 
 // DELETE /files/:id - Delete file
@@ -263,10 +284,13 @@ router.delete('/:id', asyncHandler(async (req: Request, res: Response) => {
     throw new NotFoundError('File not found');
   }
 
-  // Delete from MinIO
-  await minioService.deleteFile(file.bucket, file.objectKey);
+  // Delete the file and its previews from MinIO
+  const { processedFiles } = await FileModel.findDetails(id);
+  for (const { bucket, objectKey } of [file, ...processedFiles]) {
+    await minioService.deleteFile(bucket, objectKey);
+  }
 
-  // Soft delete from database
+  // Keep the record, marked as deleted, without what was read in the file
   await FileModel.delete(id);
 
   logger.info('File deleted successfully', {

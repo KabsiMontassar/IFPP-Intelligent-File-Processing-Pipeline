@@ -1,10 +1,7 @@
-import { exec } from 'child_process';
-import { promisify } from 'util';
+import fs from 'fs';
 import { MetadataExtractor } from '../types';
 import { config } from '../config';
 import { logger } from '../utils/logger';
-
-const execAsync = promisify(exec);
 
 export class MetadataProcessor implements MetadataExtractor {
   private tikaServerUrl: string;
@@ -13,111 +10,30 @@ export class MetadataProcessor implements MetadataExtractor {
     this.tikaServerUrl = config.tika.serverUrl;
   }
 
+  // If Tika is down this fails, and the job is tried again. A file Tika cannot read simply has no details.
   async extractMetadata(filePath: string): Promise<Record<string, any>> {
-    try {
-      // Use Apache Tika via HTTP request
-      const { stdout } = await execAsync(
-        `curl -T "${filePath}" "${this.tikaServerUrl}/meta" -H "Accept: application/json"`
-      );
-      
-      const metadata = JSON.parse(stdout);
-      
-      logger.info('Metadata extracted successfully', {
-        filePath,
-        metadataKeys: Object.keys(metadata),
-      });
-      
-      return metadata;
-    } catch (error) {
-      // Fallback to basic file metadata if Tika is not available
-      logger.warn('Tika server not available, using fallback metadata extraction', {
-        filePath,
-        error: error instanceof Error ? error.message : 'Unknown error',
-      });
-      
-      return this.extractBasicMetadata(filePath);
-    }
+    const response = await this.askTika('/meta', filePath, 'application/json');
+    const metadata = response.ok ? await response.json() as Record<string, any> : {};
+    logger.info('Metadata extracted', { filePath, metadataKeys: Object.keys(metadata) });
+    return metadata;
   }
 
   async extractText(filePath: string): Promise<string> {
-    try {
-      // Use Apache Tika for text extraction
-      const { stdout } = await execAsync(
-        `curl -T "${filePath}" "${this.tikaServerUrl}/tika" -H "Accept: text/plain"`
-      );
-      
-      logger.info('Text extracted successfully', {
-        filePath,
-        textLength: stdout.length,
-      });
-      
-      return stdout.trim();
-    } catch (error) {
-      logger.error('Text extraction failed', error, { filePath });
-      return '';
-    }
+    const response = await this.askTika('/tika', filePath, 'text/plain');
+    const text = response.ok ? (await response.text()).trim() : '';
+    logger.info('Text extracted', { filePath, textLength: text.length });
+    return text;
   }
 
-  private async extractBasicMetadata(filePath: string): Promise<Record<string, any>> {
-    try {
-      const fs = await import('fs');
-      const path = await import('path');
-      
-      const stats = fs.statSync(filePath);
-      const ext = path.extname(filePath).toLowerCase();
-      
-      return {
-        'File-Size': stats.size,
-        'File-Modified': stats.mtime.toISOString(),
-        'File-Created': stats.birthtime.toISOString(),
-        'File-Extension': ext,
-        'Content-Type': this.getMimeTypeFromExtension(ext),
-      };
-    } catch (error) {
-      logger.error('Basic metadata extraction failed', error, { filePath });
-      return {};
+  private async askTika(path: string, filePath: string, accept: string): Promise<Response> {
+    const response = await fetch(this.tikaServerUrl + path, {
+      method: 'PUT',
+      headers: { Accept: accept },
+      body: fs.readFileSync(filePath),
+    });
+    if (response.status >= 500) {
+      throw new Error(`Tika answered ${response.status}`);
     }
-  }
-
-  private getMimeTypeFromExtension(ext: string): string {
-    const mimeTypes: Record<string, string> = {
-      '.pdf': 'application/pdf',
-      '.doc': 'application/msword',
-      '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      '.xls': 'application/vnd.ms-excel',
-      '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-      '.ppt': 'application/vnd.ms-powerpoint',
-      '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
-      '.txt': 'text/plain',
-      '.csv': 'text/csv',
-      '.json': 'application/json',
-      '.xml': 'application/xml',
-      '.jpg': 'image/jpeg',
-      '.jpeg': 'image/jpeg',
-      '.png': 'image/png',
-      '.gif': 'image/gif',
-      '.bmp': 'image/bmp',
-      '.tiff': 'image/tiff',
-      '.mp4': 'video/mp4',
-      '.avi': 'video/x-msvideo',
-      '.mov': 'video/quicktime',
-      '.wmv': 'video/x-ms-wmv',
-      '.flv': 'video/x-flv',
-      '.webm': 'video/webm',
-      '.mp3': 'audio/mpeg',
-      '.wav': 'audio/wav',
-      '.flac': 'audio/flac',
-    };
-
-    return mimeTypes[ext] || 'application/octet-stream';
-  }
-
-  async isHealthy(): Promise<boolean> {
-    try {
-      const { stdout } = await execAsync(`curl -f "${this.tikaServerUrl}/version"`);
-      return stdout.includes('Apache Tika');
-    } catch (error) {
-      return false;
-    }
+    return response;
   }
 }

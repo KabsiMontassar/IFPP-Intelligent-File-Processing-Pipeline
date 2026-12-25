@@ -106,7 +106,7 @@ export interface ProcessedFile {
 
 // Job-related types
 export type JobStatus = 'waiting' | 'active' | 'completed' | 'failed' | 'delayed';
-export type JobType = 'metadata_extraction' | 'thumbnail_generation' | 'video_processing' | 'document_processing';
+export type JobType = 'metadata_extraction' | 'thumbnail_generation' | 'video_processing';
 
 export interface ProcessingJob {
   id: string;
@@ -279,13 +279,6 @@ export interface VideoProcessingJobData {
   thumbnailTime: string;
 }
 
-export interface DocumentProcessingJobData {
-  fileId: string;
-  filePath: string;
-  extractText: boolean;
-  extractMetadata: boolean;
-}
-
 // Configuration types
 export interface DatabaseConfig {
   host: string;
@@ -340,7 +333,6 @@ export interface AppConfig {
     backoffDelay: number;
   };
   security: {
-    jwtSecret: string;
     rateLimitWindow: number;
     rateLimitMax: number;
   };

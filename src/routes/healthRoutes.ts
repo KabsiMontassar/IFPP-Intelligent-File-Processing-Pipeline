@@ -52,7 +52,7 @@ router.get('/', asyncHandler(async (req: Request, res: Response) => {
 
   // Check MinIO connection
   try {
-    await minioService.fileExists(config.buckets.uploads, '.health-check');
+    await minioService.ping();
     healthStatus.services.minio = 'healthy';
   } catch (error) {
     healthStatus.services.minio = 'unhealthy';

@@ -2,12 +2,10 @@ import {
   metadataQueue,
   thumbnailQueue,
   videoQueue,
-  documentQueue,
 } from '../services/QueueService';
 import { MetadataProcessor } from '../services/MetadataProcessor';
 import { ImageProcessor } from '../services/ImageProcessor';
 import { VideoProcessor } from '../services/VideoProcessor';
-import { DocumentProcessor } from '../services/DocumentProcessor';
 import { FileModel } from '../models/FileModel';
 import { minioService } from '../services/MinIOService';
 import { config } from '../config';
@@ -26,14 +24,14 @@ if (!fs.existsSync(tempDir)) {
 const metadataProcessor = new MetadataProcessor();
 const imageProcessor = new ImageProcessor();
 const videoProcessor = new VideoProcessor();
-const documentProcessor = new DocumentProcessor();
 
 // Metadata extraction worker
 metadataQueue.process('extract-metadata', config.queue.concurrency, async (job) => {
   const { fileId, filePath, mimeType } = job.data;
   
   logger.info('Processing metadata extraction job', { fileId, filePath, mimeType });
-  
+
+  const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
   try {
     // Update file status
     await FileModel.updateStatus(fileId, 'processing', {
@@ -41,7 +39,6 @@ metadataQueue.process('extract-metadata', config.queue.concurrency, async (job) 
     });
 
     // Download file to temp location
-    const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
     const fileBuffer = await minioService.downloadFile(config.buckets.uploads, filePath);
     fs.writeFileSync(tempFilePath, fileBuffer);
 
@@ -50,15 +47,11 @@ metadataQueue.process('extract-metadata', config.queue.concurrency, async (job) 
     
     // Extract text content if it's a document
     let extractedText = '';
-    if (mimeType.includes('pdf') || mimeType.includes('document') || mimeType.includes('text')) {
+    if (!/^(image|video|audio)\//.test(mimeType)) {
       extractedText = await metadataProcessor.extractText(tempFilePath);
     }
 
-    // Save metadata to database
-    // TODO: Implement metadata model and save operation
-
-    // Clean up temp file
-    fs.unlinkSync(tempFilePath);
+    await FileModel.saveMetadata(fileId, metadata, extractedText);
 
     // Update file status
     await FileModel.updateStatus(fileId, 'processed', {
@@ -79,6 +72,8 @@ metadataQueue.process('extract-metadata', config.queue.concurrency, async (job) 
     await FileModel.updateStatus(fileId, 'failed');
     
     throw error;
+  } finally {
+    fs.rmSync(tempFilePath, { force: true });
   }
 });
 
@@ -87,10 +82,10 @@ thumbnailQueue.process('generate-thumbnails', config.queue.concurrency, async (j
   const { fileId, filePath, sizes, format, quality } = job.data;
   
   logger.info('Processing thumbnail generation job', { fileId, filePath, sizes });
-  
+
+  const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
   try {
     // Download image to temp location
-    const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
     const fileBuffer = await minioService.downloadFile(config.buckets.uploads, filePath);
     fs.writeFileSync(tempFilePath, fileBuffer);
 
@@ -115,6 +110,15 @@ thumbnailQueue.process('generate-thumbnails', config.queue.concurrency, async (j
         }
       );
       
+      await FileModel.saveProcessedFile(fileId, {
+        variant: `${thumbnail.size}px`,
+        filename: thumbnail.filename,
+        mimeType: `image/${format}`,
+        sizeBytes: thumbnail.buffer.length,
+        bucket: config.buckets.thumbnails,
+        objectKey: thumbnailKey,
+      });
+
       uploadedThumbnails.push({
         size: thumbnail.size,
         filename: thumbnail.filename,
@@ -122,11 +126,7 @@ thumbnailQueue.process('generate-thumbnails', config.queue.concurrency, async (j
       });
     }
 
-    // Save processed files and image metadata to database
-    // TODO: Implement processed files and image metadata models
-
-    // Clean up temp file
-    fs.unlinkSync(tempFilePath);
+    await FileModel.saveImageMetadata(fileId, await imageProcessor.getImageInfo(tempFilePath), exifData);
 
     logger.info('Thumbnail generation completed', {
       fileId,
@@ -138,6 +138,8 @@ thumbnailQueue.process('generate-thumbnails', config.queue.concurrency, async (j
   } catch (error) {
     logger.error('Thumbnail generation failed', error, { fileId, filePath });
     throw error;
+  } finally {
+    fs.rmSync(tempFilePath, { force: true });
   }
 });
 
@@ -146,18 +148,20 @@ videoQueue.process('process-video', config.queue.concurrency, async (job) => {
   const { fileId, filePath, thumbnailTime } = job.data;
   
   logger.info('Processing video job', { fileId, filePath, thumbnailTime });
-  
+
+  const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
   try {
     // Download video to temp location
-    const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
     const fileBuffer = await minioService.downloadFile(config.buckets.uploads, filePath);
     fs.writeFileSync(tempFilePath, fileBuffer);
 
     // Extract video metadata
     const metadata = await videoProcessor.extractMetadata(tempFilePath);
-    
-    // Generate video thumbnail
-    const thumbnailBuffer = await videoProcessor.extractThumbnail(tempFilePath, thumbnailTime);
+    await FileModel.saveVideoMetadata(fileId, metadata);
+
+    // Generate video thumbnail, from the first image if the video ends too soon
+    const seconds = thumbnailTime.split(':').reduce((total: number, part: string) => total * 60 + Number(part), 0);
+    const thumbnailBuffer = await videoProcessor.extractThumbnail(tempFilePath, metadata.duration > seconds ? thumbnailTime : '0');
     
     // Upload thumbnail to MinIO
     const thumbnailKey = `thumbnails/${fileId}/video-thumbnail.png`;
@@ -172,11 +176,14 @@ videoQueue.process('process-video', config.queue.concurrency, async (job) => {
       }
     );
 
-    // Save video metadata and processed file to database
-    // TODO: Implement video metadata and processed files models
-
-    // Clean up temp file
-    fs.unlinkSync(tempFilePath);
+    await FileModel.saveProcessedFile(fileId, {
+      variant: 'video-still',
+      filename: 'video-thumbnail.png',
+      mimeType: 'image/png',
+      sizeBytes: thumbnailBuffer.length,
+      bucket: config.buckets.thumbnails,
+      objectKey: thumbnailKey,
+    });
 
     logger.info('Video processing completed', {
       fileId,
@@ -188,49 +195,8 @@ videoQueue.process('process-video', config.queue.concurrency, async (job) => {
   } catch (error) {
     logger.error('Video processing failed', error, { fileId, filePath });
     throw error;
-  }
-});
-
-// Document processing worker
-documentQueue.process('process-document', config.queue.concurrency, async (job) => {
-  const { fileId, filePath, extractText, extractMetadata } = job.data;
-  
-  logger.info('Processing document job', { fileId, filePath, extractText, extractMetadata });
-  
-  try {
-    // Download document to temp location
-    const tempFilePath = path.join(tempDir, `${fileId}-${Date.now()}`);
-    const fileBuffer = await minioService.downloadFile(config.buckets.uploads, filePath);
-    fs.writeFileSync(tempFilePath, fileBuffer);
-
-    let metadata = {};
-    let extractedText = '';
-
-    if (extractMetadata) {
-      metadata = await documentProcessor.extractMetadata(tempFilePath);
-    }
-
-    if (extractText) {
-      extractedText = await documentProcessor.extractText(tempFilePath);
-    }
-
-    // Save document metadata to database
-    // TODO: Implement document metadata model
-
-    // Clean up temp file
-    fs.unlinkSync(tempFilePath);
-
-    logger.info('Document processing completed', {
-      fileId,
-      metadataExtracted: extractMetadata,
-      textExtracted: extractText,
-      textLength: extractedText.length,
-    });
-
-    return { metadata, extractedText };
-  } catch (error) {
-    logger.error('Document processing failed', error, { fileId, filePath });
-    throw error;
+  } finally {
+    fs.rmSync(tempFilePath, { force: true });
   }
 });
 
@@ -249,7 +215,6 @@ async function startWorkers(): Promise<void> {
       metadataQueue.close(),
       thumbnailQueue.close(),
       videoQueue.close(),
-      documentQueue.close(),
     ]);
     
     // Clean up temp directory
@@ -267,7 +232,6 @@ async function startWorkers(): Promise<void> {
       metadataQueue.close(),
       thumbnailQueue.close(),
       videoQueue.close(),
-      documentQueue.close(),
     ]);
     
     // Clean up temp directory
