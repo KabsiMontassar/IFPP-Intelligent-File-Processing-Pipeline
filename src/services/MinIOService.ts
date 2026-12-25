@@ -4,6 +4,7 @@ import { StorageService } from '../types';
 
 export class MinIOService implements StorageService {
   private client: Client;
+  private publicClient: Client;
 
   constructor() {
     this.client = new Client({
@@ -12,6 +13,15 @@ export class MinIOService implements StorageService {
       useSSL: config.minio.useSSL,
       accessKey: config.minio.accessKey,
       secretKey: config.minio.secretKey,
+    });
+    // A signed link only works for the address it was signed with. The region is given, so signing makes no request.
+    this.publicClient = new Client({
+      endPoint: config.minio.publicEndPoint,
+      port: config.minio.publicPort,
+      useSSL: config.minio.useSSL,
+      accessKey: config.minio.accessKey,
+      secretKey: config.minio.secretKey,
+      region: 'us-east-1',
     });
   }
 
@@ -29,6 +39,11 @@ export class MinIOService implements StorageService {
         console.log(`Created bucket: ${bucket}`);
       }
     }
+  }
+
+  /** Fails if MinIO does not answer. */
+  async ping(): Promise<void> {
+    await this.client.bucketExists(config.buckets.uploads);
   }
 
   async uploadFile(
@@ -94,7 +109,7 @@ export class MinIOService implements StorageService {
 
   async generatePresignedUrl(bucket: string, objectKey: string, expiry: number = 3600): Promise<string> {
     try {
-      return await this.client.presignedGetObject(bucket, objectKey, expiry);
+      return await this.publicClient.presignedGetObject(bucket, objectKey, expiry);
     } catch (error) {
       throw new Error(`Failed to generate presigned URL: ${error}`);
     }

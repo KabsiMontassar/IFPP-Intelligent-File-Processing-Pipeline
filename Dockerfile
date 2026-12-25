@@ -1,11 +1,7 @@
-FROM node:18-alpine
+FROM node:22-alpine
 
-# Install FFmpeg and other dependencies
-RUN apk add --no-cache \
-    ffmpeg \
-    imagemagick \
-    curl \
-    openjdk11-jre
+# FFmpeg makes the video stills
+RUN apk add --no-cache ffmpeg curl
 
 # Create app directory
 WORKDIR /app
@@ -14,8 +10,7 @@ WORKDIR /app
 COPY package*.json ./
 
 # Install all dependencies (including dev dependencies for building)
-# Using npm install since package-lock.json is excluded in .dockerignore
-RUN npm install
+RUN npm ci
 
 # Copy source code
 COPY . .
@@ -30,8 +25,8 @@ RUN npm prune --omit=dev
 RUN addgroup -g 1001 -S nodejs
 RUN adduser -S fileflow -u 1001
 
-# Change ownership of app directory
-RUN chown -R fileflow:nodejs /app
+# The logs are all it writes here
+RUN mkdir -p logs && chown fileflow:nodejs logs
 USER fileflow
 
 # Expose port

@@ -13,6 +13,7 @@ export class ImageProcessor implements IImageProcessor {
       
       for (const size of sizes) {
         const buffer = await sharp(inputPath)
+          .rotate() // As the camera was held
           .resize(size, size, {
             fit: 'inside',
             withoutEnlargement: true,

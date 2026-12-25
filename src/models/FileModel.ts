@@ -1,5 +1,6 @@
 import { db } from './database';
 import { FileRecord, FileStatus } from '../types';
+import { toJson, toMetadataRow } from '../utils/metadata';
 
 export class FileModel {
   private static tableName = 'files';
@@ -95,7 +96,9 @@ export class FileModel {
     if (params.query) {
       queryBuilder = queryBuilder.where(function() {
         this.where('original_name', 'ilike', `%${params.query}%`)
-          .orWhere('filename', 'ilike', `%${params.query}%`);
+          .orWhereIn('id', db('file_metadata').select('file_id')
+            .where('title', 'ilike', `%${params.query}%`)
+            .orWhere('extracted_text', 'ilike', `%${params.query}%`));
       });
     }
 
@@ -143,12 +146,16 @@ export class FileModel {
     };
   }
 
+  /** Keeps the record, without what was read in the file. */
   static async delete(id: string): Promise<boolean> {
-    const result = await db(this.tableName)
-      .where({ id })
-      .update({ deleted_at: new Date() });
-
-    return result > 0;
+    return db.transaction(async (trx) => {
+      await trx('processed_files').where({ original_file_id: id }).del();
+      for (const table of ['file_metadata', 'image_metadata', 'video_metadata']) {
+        await trx(table).where({ file_id: id }).del();
+      }
+      const result = await trx(this.tableName).where({ id }).update({ deleted_at: new Date() });
+      return result > 0;
+    });
   }
 
   static async findAll(params: {
@@ -173,6 +180,85 @@ export class FileModel {
 
     const files = await queryBuilder;
     return files.map((file: any) => this.mapFromDatabase(file));
+  }
+
+  // A retried job replaces its own earlier result
+  private static async saveDetails(table: string, row: Record<string, any>): Promise<void> {
+    await db(table).insert(row).onConflict('file_id').merge();
+  }
+
+  static async saveMetadata(fileId: string, metadata: Record<string, any>, text: string): Promise<void> {
+    await this.saveDetails('file_metadata', { file_id: fileId, ...toMetadataRow(metadata, text) });
+  }
+
+  static async saveImageMetadata(fileId: string, info: Record<string, any>, exif: Record<string, any>): Promise<void> {
+    await this.saveDetails('image_metadata', {
+      file_id: fileId,
+      width: info.width,
+      height: info.height,
+      color_space: info.colorSpace,
+      camera_make: exif.Make,
+      camera_model: exif.Model,
+      lens_model: exif.LensModel,
+      focal_length: exif.FocalLength,
+      aperture: exif.FNumber,
+      iso: exif.ISO,
+      taken_at: exif.DateTimeOriginal,
+      exif_json: toJson(exif),
+    });
+  }
+
+  static async saveVideoMetadata(fileId: string, metadata: Record<string, any>): Promise<void> {
+    const { video, audio } = metadata;
+    await this.saveDetails('video_metadata', {
+      file_id: fileId,
+      duration_seconds: metadata.duration,
+      width: video?.width,
+      height: video?.height,
+      frame_rate: video?.frameRate,
+      bit_rate: metadata.bitRate,
+      codec: video?.codec,
+      container_format: metadata.format,
+      audio_codec: audio?.codec,
+      audio_sample_rate: audio?.sampleRate,
+      audio_channels: audio?.channels,
+      has_video: !!video,
+      has_audio: !!audio,
+    });
+  }
+
+  static async saveProcessedFile(fileId: string, processed: {
+    variant: string; filename: string; mimeType: string; sizeBytes: number; bucket: string; objectKey: string;
+  }): Promise<void> {
+    await db('processed_files').insert({
+      original_file_id: fileId,
+      process_type: 'thumbnail',
+      variant: processed.variant,
+      filename: processed.filename,
+      mime_type: processed.mimeType,
+      size_bytes: processed.sizeBytes,
+      bucket: processed.bucket,
+      object_key: processed.objectKey,
+    }).onConflict(['original_file_id', 'process_type', 'variant']).merge();
+  }
+
+  static async findDetails(fileId: string) {
+    const [metadata, image, video, processedFiles] = await Promise.all([
+      db('file_metadata').where({ file_id: fileId }).first(
+        'content_type as contentType', 'language', 'title', 'author', 'description',
+        'page_count as pageCount', 'word_count as wordCount', 'extracted_text as extractedText',
+      ),
+      db('image_metadata').where({ file_id: fileId }).first(
+        'width', 'height', 'camera_make as cameraMake', 'camera_model as cameraModel', 'taken_at as takenAt',
+      ),
+      db('video_metadata').where({ file_id: fileId }).first(
+        'duration_seconds as durationSeconds', 'width', 'height', 'codec', 'audio_codec as audioCodec',
+      ),
+      db('processed_files').where({ original_file_id: fileId }).orderBy('created_at').select(
+        'variant', 'mime_type as mimeType', 'bucket', 'object_key as objectKey',
+      ) as Promise<{ variant: string; mimeType: string; bucket: string; objectKey: string }[]>,
+    ]);
+    return { metadata: metadata ?? null, image: image ?? null, video: video ?? null, processedFiles };
   }
 
   private static mapFromDatabase(dbRecord: any): FileRecord {

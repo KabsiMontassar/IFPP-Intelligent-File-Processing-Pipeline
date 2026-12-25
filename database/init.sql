@@ -9,7 +9,7 @@ CREATE EXTENSION IF NOT EXISTS "pg_trgm";
 -- Create enum types
 CREATE TYPE file_status AS ENUM ('uploading', 'uploaded', 'processing', 'processed', 'failed');
 CREATE TYPE job_status AS ENUM ('waiting', 'active', 'completed', 'failed', 'delayed');
-CREATE TYPE job_type AS ENUM ('metadata_extraction', 'thumbnail_generation', 'video_processing', 'document_processing');
+CREATE TYPE job_type AS ENUM ('metadata_extraction', 'thumbnail_generation', 'video_processing');
 
 -- Files table
 CREATE TABLE files (
@@ -18,7 +18,7 @@ CREATE TABLE files (
     filename VARCHAR(255) NOT NULL UNIQUE,
     mime_type VARCHAR(100) NOT NULL,
     size_bytes BIGINT NOT NULL,
-    hash_sha256 VARCHAR(64) UNIQUE,
+    hash_sha256 VARCHAR(64),
     bucket VARCHAR(100) NOT NULL,
     object_key VARCHAR(500) NOT NULL,
     status file_status DEFAULT 'uploading',
@@ -34,7 +34,7 @@ CREATE TABLE files (
 -- File metadata table
 CREATE TABLE file_metadata (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    file_id UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    file_id UUID NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
     content_type VARCHAR(100),
     encoding VARCHAR(50),
     language VARCHAR(10),
@@ -57,7 +57,7 @@ CREATE TABLE file_metadata (
 -- Image metadata table
 CREATE TABLE image_metadata (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    file_id UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    file_id UUID NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
     width INTEGER,
     height INTEGER,
     color_depth INTEGER,
@@ -84,7 +84,7 @@ CREATE TABLE image_metadata (
 -- Video metadata table
 CREATE TABLE video_metadata (
     id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    file_id UUID NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+    file_id UUID NOT NULL UNIQUE REFERENCES files(id) ON DELETE CASCADE,
     duration_seconds DECIMAL(10,2),
     width INTEGER,
     height INTEGER,
@@ -172,22 +172,20 @@ CREATE TABLE file_access_logs (
 CREATE INDEX idx_files_status ON files(status);
 CREATE INDEX idx_files_mime_type ON files(mime_type);
 CREATE INDEX idx_files_created_at ON files(created_at);
-CREATE INDEX idx_files_hash ON files(hash_sha256);
+-- A deleted file can be sent again
+CREATE UNIQUE INDEX idx_files_hash ON files(hash_sha256) WHERE deleted_at IS NULL;
 CREATE INDEX idx_files_deleted_at ON files(deleted_at) WHERE deleted_at IS NULL;
 
-CREATE INDEX idx_file_metadata_file_id ON file_metadata(file_id);
 CREATE INDEX idx_file_metadata_title ON file_metadata USING gin(title gin_trgm_ops);
 CREATE INDEX idx_file_metadata_author ON file_metadata USING gin(author gin_trgm_ops);
 CREATE INDEX idx_file_metadata_keywords ON file_metadata USING gin(keywords);
 CREATE INDEX idx_file_metadata_text ON file_metadata USING gin(extracted_text gin_trgm_ops);
 CREATE INDEX idx_file_metadata_json ON file_metadata USING gin(metadata_json);
 
-CREATE INDEX idx_image_metadata_file_id ON image_metadata(file_id);
 CREATE INDEX idx_image_metadata_dimensions ON image_metadata(width, height);
 CREATE INDEX idx_image_metadata_taken_at ON image_metadata(taken_at);
 CREATE INDEX idx_image_metadata_gps ON image_metadata(gps_latitude, gps_longitude) WHERE gps_latitude IS NOT NULL;
 
-CREATE INDEX idx_video_metadata_file_id ON video_metadata(file_id);
 CREATE INDEX idx_video_metadata_duration ON video_metadata(duration_seconds);
 CREATE INDEX idx_video_metadata_dimensions ON video_metadata(width, height);
 
@@ -260,8 +258,5 @@ GROUP BY f.id, f.original_name, f.filename, f.mime_type, f.size_bytes, f.status,
          fm.title, fm.author, fm.subject, fm.description, fm.keywords, fm.extracted_text;
 
 -- Create search indexes on the underlying tables instead of the view
-CREATE INDEX idx_file_metadata_title ON file_metadata USING gin(title gin_trgm_ops);
-CREATE INDEX idx_file_metadata_extracted_text ON file_metadata USING gin(extracted_text gin_trgm_ops);
 CREATE INDEX idx_files_original_name ON files USING gin(original_name gin_trgm_ops);
 CREATE INDEX idx_file_metadata_description ON file_metadata USING gin(description gin_trgm_ops);
-CREATE INDEX idx_file_metadata_keywords ON file_metadata USING gin(keywords gin_trgm_ops);

@@ -30,6 +30,9 @@ export const config = {
     endPoint: process.env.MINIO_ENDPOINT || 'localhost',
     port: parseInt(process.env.MINIO_PORT || '9000', 10),
     useSSL: process.env.MINIO_USE_SSL === 'true',
+    // The address people outside the containers use, for the download links
+    publicEndPoint: process.env.MINIO_PUBLIC_ENDPOINT || process.env.MINIO_ENDPOINT || 'localhost',
+    publicPort: parseInt(process.env.MINIO_PUBLIC_PORT || process.env.MINIO_PORT || '9000', 10),
     accessKey: process.env.MINIO_ACCESS_KEY || 'fileflow_admin',
     secretKey: process.env.MINIO_SECRET_KEY || 'fileflow_admin_password',
   },
@@ -46,7 +49,7 @@ export const config = {
     maxSize: parseInt(process.env.MAX_FILE_SIZE || '104857600', 10), // 100MB
     allowedTypes: process.env.ALLOWED_FILE_TYPES?.split(',') || [
       'pdf', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'txt', 'csv', 'json', 'xml',
-      'jpg', 'jpeg', 'png', 'gif', 'bmp', 'tiff',
+      'jpg', 'jpeg', 'png', 'gif', 'tiff',
       'mp4', 'avi', 'mov', 'wmv', 'flv', 'webm',
       'mp3', 'wav', 'flac'
     ],
@@ -74,7 +77,6 @@ export const config = {
 
   // Security Configuration
   security: {
-    jwtSecret: process.env.JWT_SECRET || 'your-super-secret-jwt-key-change-in-production',
     rateLimitWindow: parseInt(process.env.RATE_LIMIT_WINDOW || '900000', 10), // 15 minutes
     rateLimitMax: parseInt(process.env.RATE_LIMIT_MAX || '100', 10),
   },

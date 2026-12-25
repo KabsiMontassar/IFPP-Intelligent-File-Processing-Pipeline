@@ -5,7 +5,6 @@ import {
   MetadataExtractionJobData,
   ThumbnailGenerationJobData,
   VideoProcessingJobData,
-  DocumentProcessingJobData,
 } from '../types';
 import { logger } from '../utils/logger';
 
@@ -53,23 +52,6 @@ export const thumbnailQueue = new Queue('thumbnail generation', {
 });
 
 export const videoQueue = new Queue('video processing', {
-  redis: {
-    host: config.redis.host,
-    port: config.redis.port,
-    password: config.redis.password,
-  },
-  defaultJobOptions: {
-    attempts: config.queue.attempts,
-    backoff: {
-      type: 'exponential',
-      delay: config.queue.backoffDelay,
-    },
-    removeOnComplete: 10,
-    removeOnFail: 50,
-  },
-});
-
-export const documentQueue = new Queue('document processing', {
   redis: {
     host: config.redis.host,
     port: config.redis.port,
@@ -152,48 +134,22 @@ export class QueueService {
     }
   }
 
-  async addDocumentProcessingJob(data: DocumentProcessingJobData, priority = 0): Promise<void> {
-    try {
-      await documentQueue.add('process-document', data, {
-        priority,
-        delay: 0,
-      });
-      
-      logger.info('Document processing job added to queue', {
-        fileId: data.fileId,
-        filePath: data.filePath,
-        extractText: data.extractText,
-        extractMetadata: data.extractMetadata,
-        priority,
-      });
-    } catch (error) {
-      logger.error('Failed to add document processing job to queue', error, {
-        fileId: data.fileId,
-        filePath: data.filePath,
-      });
-      throw error;
-    }
-  }
-
   async getQueueStatus(): Promise<{
     metadata: any;
     thumbnail: any;
     video: any;
-    document: any;
   }> {
     try {
-      const [metadataStats, thumbnailStats, videoStats, documentStats] = await Promise.all([
+      const [metadataStats, thumbnailStats, videoStats] = await Promise.all([
         metadataQueue.getJobCounts(),
         thumbnailQueue.getJobCounts(),
         videoQueue.getJobCounts(),
-        documentQueue.getJobCounts(),
       ]);
 
       return {
         metadata: metadataStats,
         thumbnail: thumbnailStats,
         video: videoStats,
-        document: documentStats,
       };
     } catch (error) {
       logger.error('Failed to get queue status', error);
@@ -207,7 +163,6 @@ export class QueueService {
         metadataQueue.empty(),
         thumbnailQueue.empty(),
         videoQueue.empty(),
-        documentQueue.empty(),
       ]);
       
       logger.info('All queues cleared');
@@ -225,7 +180,6 @@ export class QueueService {
         metadataQueue.close(),
         thumbnailQueue.close(),
         videoQueue.close(),
-        documentQueue.close(),
       ]);
       
       await redis.disconnect();
@@ -282,22 +236,6 @@ videoQueue.on('completed', (job) => {
 
 videoQueue.on('failed', (job, err) => {
   logger.error('Video processing job failed', err, {
-    jobId: job.id,
-    fileId: job.data.fileId,
-    attempts: job.attemptsMade,
-  });
-});
-
-documentQueue.on('completed', (job) => {
-  logger.info('Document processing job completed', {
-    jobId: job.id,
-    fileId: job.data.fileId,
-    duration: Date.now() - job.timestamp,
-  });
-});
-
-documentQueue.on('failed', (job, err) => {
-  logger.error('Document processing job failed', err, {
     jobId: job.id,
     fileId: job.data.fileId,
     attempts: job.attemptsMade,

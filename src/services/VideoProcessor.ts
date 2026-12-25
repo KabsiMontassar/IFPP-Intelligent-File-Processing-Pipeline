@@ -15,7 +15,7 @@ export class VideoProcessor implements IVideoProcessor {
           timestamps: [timeOffset],
           filename: path.basename(tempOutput),
           folder: tempDir,
-          size: '1280x720',
+          size: '1280x?',
         })
         .on('end', () => {
           try {
